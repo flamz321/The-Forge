@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --forge-void: #0a0c10;
+  --forge-ink: #12161f;
+  --forge-moss: #1a3a2a;
+  --forge-fern: #2d6a4f;
+  --forge-rune: #7b5ea7;
+  --forge-ember: #c45c26;
+  --forge-gold: #d4a017;
+  --forge-bone: #e8dcc8;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--forge-void);
+}
+
+body {
+  font-family: "Source Serif 4", Georgia, serif;
+  overflow: hidden;
+}
+
+@layer components {
+  .forge-panel {
+    @apply rounded-sm border border-forge-fern/40 bg-forge-ink/90 shadow-rune backdrop-blur-md;
+    background-image: linear-gradient(
+      145deg,
+      rgba(45, 106, 79, 0.12),
+      rgba(18, 22, 31, 0.92)
+    );
+  }
+
+  .forge-btn {
+    @apply relative inline-flex items-center justify-center gap-2 rounded-sm border border-forge-gold/40
+      bg-gradient-to-b from-forge-moss to-forge-void px-5 py-2.5 font-ui text-sm font-semibold
+      tracking-wide text-forge-bone transition hover:border-forge-gold hover:shadow-ember
+      active:translate-y-px disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .forge-btn-ember {
+    @apply forge-btn border-forge-ember/50 from-forge-ember/80 to-forge-blood;
+  }
+
+  .forge-input {
+    @apply w-full rounded-sm border border-forge-fern/50 bg-forge-void/80 px-3 py-2 font-ui
+      text-forge-bone outline-none ring-forge-rune/40 placeholder:text-forge-mist/50 focus:ring-2;
+  }
+
+  .forge-title {
+    @apply font-display text-4xl font-bold tracking-wider text-forge-gold drop-shadow-[0_2px_12px_rgba(212,160,23,0.35)];
+  }
+
+  .rune-border {
+    box-shadow:
+      inset 0 0 0 1px rgba(123, 94, 167, 0.35),
+      inset 0 0 24px rgba(45, 106, 79, 0.15),
+      0 0 30px rgba(10, 12, 16, 0.8);
+  }
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #2d6a4f;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-track {
+  background: #0a0c10;
+}

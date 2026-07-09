@@ -1,0 +1,318 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Race {
+  Human
+  Elf
+  Dwarf
+  Orc
+  Undead
+  Dragonkin
+}
+
+enum ClassName {
+  Warrior
+  Mage
+  Rogue
+  Cleric
+  Ranger
+  Warlock
+}
+
+enum AdminRole {
+  moderator
+  admin
+  superadmin
+}
+
+enum InventorySource {
+  drop
+  quest
+  admin_spawn
+  marketplace
+  craft
+  starter
+}
+
+enum AdminAction {
+  ban_player
+  unban_player
+  suspend_player
+  adjust_stats
+  spawn_item
+  pause_contract
+  unpause_contract
+  force_username
+}
+
+enum QuestStatus {
+  active
+  completed
+  failed
+  abandoned
+}
+
+enum ListingStatus {
+  active
+  sold
+  cancelled
+}
+
+model Account {
+  id            String      @id @default(cuid())
+  walletAddress String      @unique @map("wallet_address") @db.VarChar(42)
+  createdAt     DateTime    @default(now()) @map("created_at")
+  updatedAt     DateTime    @updatedAt @map("updated_at")
+  isBanned      Boolean     @default(false) @map("is_banned")
+  suspensionEndsAt DateTime? @map("suspension_ends_at")
+  banReason     String?     @map("ban_reason")
+  characters    Character[]
+  sessions      Session[]
+  challenges    AuthChallenge[]
+  admin         Admin?
+  guildMemberships GuildMember[]
+  marketListings MarketListing[] @relation("SellerListings")
+
+  @@map("accounts")
+}
+
+model Character {
+  id              String    @id @default(cuid())
+  accountId       String    @map("account_id")
+  account         Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  username        String    @unique @db.VarChar(24)
+  race            Race
+  class           ClassName
+  level           Int       @default(0)
+  experience      BigInt    @default(0)
+  gold            BigInt    @default(0)
+  strength        Int       @default(10)
+  dexterity       Int       @default(10)
+  constitution    Int       @default(10)
+  intelligence    Int       @default(10)
+  wisdom          Int       @default(10)
+  charisma        Int       @default(10)
+  currentHp       Int       @default(100) @map("current_hp")
+  currentMana     Int       @default(50) @map("current_mana")
+  currentZone     String    @default("tutorial_grove") @map("current_zone") @db.VarChar(64)
+  posX            Float     @default(512) @map("pos_x")
+  posY            Float     @default(512) @map("pos_y")
+  skinTone        Int       @default(2) @map("skin_tone")
+  hairStyle       Int       @default(0) @map("hair_style")
+  hairColor       Int       @default(30) @map("hair_color")
+  dyePrimary      Int       @default(140) @map("dye_primary")
+  dyeSecondary    Int       @default(280) @map("dye_secondary")
+  isBanned        Boolean   @default(false) @map("is_banned")
+  suspensionEndsAt DateTime? @map("suspension_ends_at")
+  banReason       String?   @map("ban_reason")
+  onchainTxHash   String?   @map("onchain_tx_hash")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  inventory       InventoryItem[]
+  equipment       Equipment[]
+  questProgress   QuestProgress[]
+  skillNodes      SkillNode[]
+
+  @@index([accountId])
+  @@index([level])
+  @@index([currentZone])
+  @@index([isBanned])
+  @@map("characters")
+}
+
+model Admin {
+  walletAddress String    @id @map("wallet_address") @db.VarChar(42)
+  account       Account   @relation(fields: [walletAddress], references: [walletAddress])
+  roleLevel     AdminRole @default(moderator) @map("role_level")
+  displayName   String?   @map("display_name") @db.VarChar(64)
+  createdAt     DateTime  @default(now()) @map("created_at")
+  createdBy     String?   @map("created_by") @db.VarChar(42)
+  logs          AdminLog[]
+
+  @@map("admins")
+}
+
+model AdminLog {
+  id           String      @id @default(cuid())
+  adminWallet  String      @map("admin_wallet") @db.VarChar(42)
+  admin        Admin       @relation(fields: [adminWallet], references: [walletAddress])
+  action       AdminAction
+  targetWallet String?     @map("target_wallet") @db.VarChar(42)
+  payload      Json        @default("{}")
+  createdAt    DateTime    @default(now()) @map("created_at")
+
+  @@index([adminWallet])
+  @@index([targetWallet])
+  @@index([createdAt])
+  @@map("admin_logs")
+}
+
+model AuthChallenge {
+  id            String    @id @default(cuid())
+  accountId     String?   @map("account_id")
+  account       Account?  @relation(fields: [accountId], references: [id])
+  walletAddress String    @map("wallet_address") @db.VarChar(42)
+  nonce         String    @unique @db.VarChar(66)
+  issuedAt      DateTime  @default(now()) @map("issued_at")
+  expiresAt     DateTime  @map("expires_at")
+  consumedAt    DateTime? @map("consumed_at")
+
+  @@index([walletAddress])
+  @@map("auth_challenges")
+}
+
+model Session {
+  id            String    @id @default(cuid())
+  accountId     String    @map("account_id")
+  account       Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  jti           String    @unique @db.VarChar(66)
+  isAdmin       Boolean   @default(false) @map("is_admin")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  expiresAt     DateTime  @map("expires_at")
+  revokedAt     DateTime? @map("revoked_at")
+
+  @@index([accountId])
+  @@map("sessions")
+}
+
+model InventoryItem {
+  id            String          @id @default(cuid())
+  characterId   String          @map("character_id")
+  character     Character       @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  itemTypeId    String          @map("item_type_id") @db.VarChar(64)
+  amount        Int             @default(1)
+  slotIndex     Int?            @map("slot_index")
+  durability    Int             @default(100)
+  source        InventorySource @default(drop)
+  metadata      Json            @default("{}")
+  createdAt     DateTime        @default(now()) @map("created_at")
+  updatedAt     DateTime        @updatedAt @map("updated_at")
+  equippedAs    Equipment?
+
+  @@index([characterId])
+  @@index([characterId, itemTypeId])
+  @@map("inventory_items")
+}
+
+model Equipment {
+  id              String        @id @default(cuid())
+  characterId     String        @map("character_id")
+  character       Character     @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  slot            String        @db.VarChar(32)
+  inventoryItemId String        @unique @map("inventory_item_id")
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, slot])
+  @@map("equipment")
+}
+
+model QuestDefinition {
+  id          String   @id
+  name        String
+  description String
+  zoneId      String   @map("zone_id")
+  minLevel    Int      @default(0) @map("min_level")
+  objectives  Json
+  rewards     Json
+  nextQuestId String?  @map("next_quest_id")
+  progress    QuestProgress[]
+
+  @@map("quest_definitions")
+}
+
+model QuestProgress {
+  id          String           @id @default(cuid())
+  characterId String           @map("character_id")
+  character   Character        @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  questId     String           @map("quest_id")
+  quest       QuestDefinition  @relation(fields: [questId], references: [id])
+  status      QuestStatus      @default(active)
+  progress    Json             @default("{}")
+  startedAt   DateTime         @default(now()) @map("started_at")
+  completedAt DateTime?        @map("completed_at")
+
+  @@unique([characterId, questId])
+  @@map("quest_progress")
+}
+
+model Guild {
+  id          String        @id @default(cuid())
+  name        String        @unique @db.VarChar(32)
+  tag         String        @unique @db.VarChar(6)
+  description String        @default("")
+  leaderWallet String       @map("leader_wallet") @db.VarChar(42)
+  treasuryGold BigInt       @default(0) @map("treasury_gold")
+  createdAt   DateTime      @default(now()) @map("created_at")
+  members     GuildMember[]
+
+  @@map("guilds")
+}
+
+model GuildMember {
+  id            String   @id @default(cuid())
+  guildId       String   @map("guild_id")
+  guild         Guild    @relation(fields: [guildId], references: [id], onDelete: Cascade)
+  accountId     String   @map("account_id")
+  account       Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  rank          String   @default("member") @db.VarChar(16)
+  joinedAt      DateTime @default(now()) @map("joined_at")
+
+  @@unique([guildId, accountId])
+  @@map("guild_members")
+}
+
+model SkillNode {
+  id          String    @id @default(cuid())
+  characterId String    @map("character_id")
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  nodeId      String    @map("node_id") @db.VarChar(64)
+  rank        Int       @default(1)
+  unlockedAt  DateTime  @default(now()) @map("unlocked_at")
+
+  @@unique([characterId, nodeId])
+  @@map("skill_nodes")
+}
+
+model MarketListing {
+  id              String        @id @default(cuid())
+  sellerAccountId String        @map("seller_account_id")
+  seller          Account       @relation("SellerListings", fields: [sellerAccountId], references: [id])
+  itemTypeId      String        @map("item_type_id") @db.VarChar(64)
+  amount          Int           @default(1)
+  priceGold       BigInt?       @map("price_gold")
+  priceForgeWei   String?       @map("price_forge_wei")
+  onchainListingId String?      @map("onchain_listing_id")
+  status          ListingStatus @default(active)
+  createdAt       DateTime      @default(now()) @map("created_at")
+  soldAt          DateTime?     @map("sold_at")
+
+  @@index([status])
+  @@map("market_listings")
+}
+
+model WorldEvent {
+  id          String    @id @default(cuid())
+  eventType   String    @map("event_type") @db.VarChar(64)
+  zoneId      String    @map("zone_id") @db.VarChar(64)
+  payload     Json      @default("{}")
+  startsAt    DateTime  @map("starts_at")
+  endsAt      DateTime  @map("ends_at")
+  announced   Boolean   @default(false)
+
+  @@index([startsAt, endsAt])
+  @@map("world_events")
+}
+
+model XpLevelCache {
+  level         Int    @id
+  xpRequired    BigInt @map("xp_required")
+  cumulativeXp  BigInt @map("cumulative_xp")
+
+  @@map("xp_level_cache")
+}
