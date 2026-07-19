@@ -4,9 +4,11 @@ pragma solidity ^0.8.24;
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {BondingCurveToken} from "./BondingCurveToken.sol";
+import {SushiRobinhood} from "./libraries/SushiRobinhood.sol";
 
 /// @title LaunchpadFactory
 /// @notice Factory for deploying pump.fun-style bonding-curve tokens on Robinhood Chain.
+///         Graduated liquidity is seeded into SushiSwap V3 (clAMM).
 contract LaunchpadFactory is Ownable, ReentrancyGuard {
     struct CurveConfig {
         uint256 totalSupplyCap;
@@ -14,11 +16,13 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
         uint256 virtualEthReserve;
         uint256 graduationEthTarget;
         uint16 protocolFeeBps;
+        uint24 poolFee;
     }
 
     uint256 public creationFee;
     address public feeRecipient;
-    address public uniswapRouter;
+    address public positionManager;
+    address public weth;
     CurveConfig public curveConfig;
 
     address[] public allTokens;
@@ -40,19 +44,22 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
     );
     event CreationFeeUpdated(uint256 creationFee);
     event FeeRecipientUpdated(address indexed feeRecipient);
-    event UniswapRouterUpdated(address indexed router);
+    event PositionManagerUpdated(address indexed positionManager);
+    event WethUpdated(address indexed weth);
     event CurveConfigUpdated(
         uint256 totalSupplyCap,
         uint256 tokensForSale,
         uint256 virtualEthReserve,
         uint256 graduationEthTarget,
-        uint16 protocolFeeBps
+        uint16 protocolFeeBps,
+        uint24 poolFee
     );
 
     constructor(
         address owner_,
         address feeRecipient_,
-        address uniswapRouter_,
+        address positionManager_,
+        address weth_,
         uint256 creationFee_,
         CurveConfig memory config_
     ) Ownable(owner_) {
@@ -60,7 +67,9 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
         _validateConfig(config_);
 
         feeRecipient = feeRecipient_;
-        uniswapRouter = uniswapRouter_;
+        positionManager =
+            positionManager_ == address(0) ? SushiRobinhood.V3_POSITION_MANAGER : positionManager_;
+        weth = weth_ == address(0) ? SushiRobinhood.WETH : weth_;
         creationFee = creationFee_;
         curveConfig = config_;
     }
@@ -83,7 +92,9 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
                 metadataURI: metadataURI,
                 creator: msg.sender,
                 feeRecipient: feeRecipient,
-                uniswapRouter: uniswapRouter,
+                positionManager: positionManager,
+                weth: weth,
+                poolFee: cfg.poolFee,
                 totalSupplyCap: cfg.totalSupplyCap,
                 tokensForSale: cfg.tokensForSale,
                 virtualEthReserve: cfg.virtualEthReserve,
@@ -101,7 +112,6 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
             _sendEth(feeRecipient, creationFee);
         }
 
-        // Refund excess creation payment.
         uint256 refund = msg.value - creationFee;
         if (refund > 0) {
             _sendEth(msg.sender, refund);
@@ -129,9 +139,15 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
         emit FeeRecipientUpdated(newRecipient);
     }
 
-    function setUniswapRouter(address router) external onlyOwner {
-        uniswapRouter = router;
-        emit UniswapRouterUpdated(router);
+    function setPositionManager(address manager) external onlyOwner {
+        positionManager = manager;
+        emit PositionManagerUpdated(manager);
+    }
+
+    function setWeth(address weth_) external onlyOwner {
+        require(weth_ != address(0), "weth");
+        weth = weth_;
+        emit WethUpdated(weth_);
     }
 
     function setCurveConfig(CurveConfig calldata config_) external onlyOwner {
@@ -142,21 +158,22 @@ contract LaunchpadFactory is Ownable, ReentrancyGuard {
             config_.tokensForSale,
             config_.virtualEthReserve,
             config_.graduationEthTarget,
-            config_.protocolFeeBps
+            config_.protocolFeeBps,
+            config_.poolFee
         );
     }
 
-    /// @notice Push a router update to an already-launched token (e.g. before it graduates).
-    function setTokenRouter(address token, address router) external onlyOwner {
+    /// @notice Push a position-manager update to an already-launched token.
+    function setTokenPositionManager(address token, address manager) external onlyOwner {
         require(isLaunchedToken[token], "unknown token");
-        BondingCurveToken(payable(token)).setUniswapRouter(router);
+        BondingCurveToken(payable(token)).setPositionManager(manager);
     }
 
     function _validateConfig(CurveConfig memory cfg) internal pure {
         if (
             cfg.totalSupplyCap == 0 || cfg.tokensForSale == 0
                 || cfg.tokensForSale >= cfg.totalSupplyCap || cfg.virtualEthReserve == 0
-                || cfg.graduationEthTarget == 0 || cfg.protocolFeeBps >= 10_000
+                || cfg.graduationEthTarget == 0 || cfg.protocolFeeBps >= 10_000 || cfg.poolFee == 0
         ) {
             revert InvalidConfig();
         }

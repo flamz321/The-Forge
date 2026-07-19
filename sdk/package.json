@@ -1,0 +1,14 @@
+{
+  "name": "@the-forge/sushi-sdk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Sushi Quote/Swap API helpers for Robinhood Chain launchpad tokens",
+  "scripts": {
+    "quote": "node quote.mjs",
+    "swap": "node swap.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

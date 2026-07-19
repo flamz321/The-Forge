@@ -2,13 +2,20 @@
 pragma solidity ^0.8.24;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {BondingCurveMath} from "./libraries/BondingCurveMath.sol";
-import {IUniswapV2Factory, IUniswapV2Router02} from "./interfaces/IUniswapV2Router02.sol";
+import {SqrtPriceMath} from "./libraries/SqrtPriceMath.sol";
+import {TickMath} from "./libraries/TickMath.sol";
+import {
+    INonfungiblePositionManager,
+    ISushiSwapV3Factory,
+    IWETH9
+} from "./interfaces/ISushiSwapV3.sol";
 
 /// @title BondingCurveToken
 /// @notice Pump.fun-style ERC-20 with a constant-product ETH bonding curve that
-///         graduates into a Uniswap V2 pool once the raise target is hit.
+///         graduates into a SushiSwap V3 (clAMM) pool once the raise target is hit.
 contract BondingCurveToken is ERC20, ReentrancyGuard {
     uint256 public constant FEE_DENOMINATOR = 10_000;
     address public constant DEAD = address(0xdead);
@@ -20,7 +27,9 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         string metadataURI;
         address creator;
         address feeRecipient;
-        address uniswapRouter;
+        address positionManager;
+        address weth;
+        uint24 poolFee;
         uint256 totalSupplyCap;
         uint256 tokensForSale;
         uint256 virtualEthReserve;
@@ -31,6 +40,7 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
     address public immutable factory;
     address public immutable creator;
     address public immutable feeRecipient;
+    address public immutable weth;
 
     uint256 public immutable totalSupplyCap;
     uint256 public immutable tokensForSale;
@@ -38,16 +48,18 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
     uint256 public immutable virtualEthReserve;
     uint256 public immutable graduationEthTarget;
     uint16 public immutable protocolFeeBps;
+    uint24 public immutable poolFee;
 
     string public metadataURI;
-    address public uniswapRouter;
+    address public positionManager;
 
     uint256 public virtualEth;
     uint256 public virtualTokens;
     uint256 public realEthReserves;
     uint256 public tokensSold;
     bool public graduated;
-    address public pair;
+    address public pool;
+    uint256 public positionTokenId;
 
     error OnlyFactory();
     error AlreadyGraduated();
@@ -55,16 +67,20 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
     error SlippageExceeded();
     error InvalidAmount();
     error TransferFailed();
-    error RouterNotSet();
+    error PositionManagerNotSet();
     error DirectEthNotAllowed();
 
     event Buy(address indexed buyer, uint256 ethIn, uint256 tokensOut, uint256 feeEth);
     event Sell(address indexed seller, uint256 tokensIn, uint256 ethOut, uint256 feeEth);
     event Graduated(
-        address indexed pair, uint256 ethLiquidity, uint256 tokenLiquidity, uint256 lpTokensBurned
+        address indexed pool,
+        uint256 indexed positionTokenId,
+        uint256 ethLiquidity,
+        uint256 tokenLiquidity,
+        uint128 liquidity
     );
     event MetadataURIUpdated(string metadataURI);
-    event UniswapRouterUpdated(address indexed router);
+    event PositionManagerUpdated(address indexed positionManager);
 
     modifier onlyFactory() {
         if (msg.sender != factory) revert OnlyFactory();
@@ -78,15 +94,19 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
 
     constructor(InitParams memory p) ERC20(p.name, p.symbol) {
         require(p.creator != address(0) && p.feeRecipient != address(0), "zero addr");
+        require(p.weth != address(0), "weth");
         require(p.tokensForSale > 0 && p.tokensForSale < p.totalSupplyCap, "supply");
         require(p.virtualEthReserve > 0 && p.graduationEthTarget > 0, "curve");
         require(p.protocolFeeBps < FEE_DENOMINATOR, "fee");
+        require(p.poolFee > 0, "pool fee");
 
         factory = msg.sender;
         creator = p.creator;
         feeRecipient = p.feeRecipient;
         metadataURI = p.metadataURI;
-        uniswapRouter = p.uniswapRouter;
+        positionManager = p.positionManager;
+        weth = p.weth;
+        poolFee = p.poolFee;
 
         totalSupplyCap = p.totalSupplyCap;
         tokensForSale = p.tokensForSale;
@@ -96,13 +116,10 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         protocolFeeBps = p.protocolFeeBps;
 
         // Seed virtual reserves so selling `tokensForSale` raises ~graduationEthTarget.
-        // vToken0 = tokensForSale * (vEth0 + G) / G
         virtualEth = p.virtualEthReserve;
         virtualTokens = (p.tokensForSale * (p.virtualEthReserve + p.graduationEthTarget))
             / p.graduationEthTarget;
 
-        // Mint full supply to this contract. Curve inventory is sold from here; LP remainder
-        // stays locked until graduation.
         _mint(address(this), p.totalSupplyCap);
     }
 
@@ -120,7 +137,6 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         feeEth = (ethAmount * protocolFeeBps) / FEE_DENOMINATOR;
         ethToCurve = ethAmount - feeEth;
 
-        // Cap spend so the raise never overshoots the graduation target.
         uint256 remaining = graduationEthTarget - realEthReserves;
         if (ethToCurve > remaining) {
             ethToCurve = remaining;
@@ -154,14 +170,12 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         ethOut = ethFromCurve - feeEth;
     }
 
-    /// @notice Spot market cap in wei using the current bonding-curve price of 1 token.
     function marketCap() external view returns (uint256) {
         if (virtualTokens <= 1e18) return 0;
         uint256 ethForOne = BondingCurveMath.getEthInForTokens(1e18, virtualEth, virtualTokens);
         return (ethForOne * totalSupplyCap) / 1e18;
     }
 
-    /// @notice Raise progress toward graduation, in basis points (10_000 = 100%).
     function progressBps() external view returns (uint256) {
         return (realEthReserves * FEE_DENOMINATOR) / graduationEthTarget;
     }
@@ -170,7 +184,6 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
     // Trading
     // -------------------------------------------------------------------------
 
-    /// @notice Buy tokens with ETH along the bonding curve.
     function buy(uint256 minTokensOut, address to)
         external
         payable
@@ -210,7 +223,6 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         return quoteTokens;
     }
 
-    /// @notice Sell tokens back to the bonding curve for ETH.
     function sell(uint256 tokenAmount, uint256 minEthOut, address to)
         external
         nonReentrant
@@ -240,7 +252,6 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         return quoteEth;
     }
 
-    /// @notice Permissionless kick if the curve is complete but graduation did not run.
     function graduate() external nonReentrant notGraduated {
         if (realEthReserves < graduationEthTarget && tokensSold < tokensForSale) {
             revert CurveNotComplete();
@@ -252,9 +263,9 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
     // Admin
     // -------------------------------------------------------------------------
 
-    function setUniswapRouter(address router) external onlyFactory {
-        uniswapRouter = router;
-        emit UniswapRouterUpdated(router);
+    function setPositionManager(address manager) external onlyFactory {
+        positionManager = manager;
+        emit PositionManagerUpdated(manager);
     }
 
     function setMetadataURI(string calldata uri) external {
@@ -271,8 +282,8 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         if (graduated) revert AlreadyGraduated();
         graduated = true;
 
-        address router = uniswapRouter;
-        if (router == address(0)) revert RouterNotSet();
+        address npm = positionManager;
+        if (npm == address(0)) revert PositionManagerNotSet();
 
         uint256 ethLiquidity = realEthReserves;
         uint256 tokenLiquidity = balanceOf(address(this));
@@ -283,27 +294,70 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
         }
 
         realEthReserves = 0;
-        _approve(address(this), router, tokenLiquidity);
 
-        (uint256 amountToken, uint256 amountETH, uint256 liquidity) = IUniswapV2Router02(router)
-        .addLiquidityETH{value: ethLiquidity}(
-            address(this), tokenLiquidity, 0, 0, DEAD, block.timestamp
-        );
+        // Wrap ETH → WETH for the clAMM mint.
+        IWETH9(weth).deposit{value: ethLiquidity}();
 
+        address token0 = address(this) < weth ? address(this) : weth;
+        address token1 = address(this) < weth ? weth : address(this);
+        bool tokenIsToken0 = address(this) < weth;
+
+        uint256 amount0Desired = tokenIsToken0 ? tokenLiquidity : ethLiquidity;
+        uint256 amount1Desired = tokenIsToken0 ? ethLiquidity : tokenLiquidity;
+
+        uint160 sqrtPriceX96 = SqrtPriceMath.encodeSqrtPriceX96(amount0Desired, amount1Desired);
+
+        pool = INonfungiblePositionManager(npm)
+            .createAndInitializePoolIfNecessary(token0, token1, poolFee, sqrtPriceX96);
+
+        int24 tickSpacing = ISushiSwapV3Factory(INonfungiblePositionManager(npm).factory())
+            .feeAmountTickSpacing(poolFee);
+        if (tickSpacing == 0) {
+            // Fallback for mocks / unusual fee tiers: 1% → 200 tick spacing.
+            tickSpacing = 200;
+        }
+        (int24 tickLower, int24 tickUpper) = TickMath.fullRangeTicks(tickSpacing);
+
+        _approve(address(this), npm, tokenLiquidity);
+        IERC20(weth).approve(npm, ethLiquidity);
+
+        (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1) = INonfungiblePositionManager(
+                npm
+            )
+            .mint(
+                INonfungiblePositionManager.MintParams({
+                token0: token0,
+                token1: token1,
+                fee: poolFee,
+                tickLower: tickLower,
+                tickUpper: tickUpper,
+                amount0Desired: amount0Desired,
+                amount1Desired: amount1Desired,
+                amount0Min: 0,
+                amount1Min: 0,
+                recipient: address(this),
+                deadline: block.timestamp
+            })
+            );
+
+        positionTokenId = tokenId;
+
+        // Permanently lock the position NFT.
+        INonfungiblePositionManager(npm).safeTransferFrom(address(this), DEAD, tokenId);
+
+        // Burn leftover launch tokens; unwrap leftover WETH dust.
         uint256 leftoverTokens = balanceOf(address(this));
         if (leftoverTokens > 0) {
             _burn(address(this), leftoverTokens);
         }
+        uint256 leftoverWeth = IWETH9(weth).balanceOf(address(this));
+        if (leftoverWeth > 0) {
+            IWETH9(weth).withdraw(leftoverWeth);
+        }
 
-        pair = _getPair(router);
-        emit Graduated(pair, amountETH, amountToken, liquidity);
-    }
-
-    function _getPair(address router) internal view returns (address) {
-        address factoryAddr = IUniswapV2Router02(router).factory();
-        address weth = IUniswapV2Router02(router).WETH();
-        if (factoryAddr == address(0) || weth == address(0)) return address(0);
-        return IUniswapV2Factory(factoryAddr).getPair(address(this), weth);
+        uint256 ethUsed = tokenIsToken0 ? amount1 : amount0;
+        uint256 tokenUsed = tokenIsToken0 ? amount0 : amount1;
+        emit Graduated(pool, tokenId, ethUsed, tokenUsed, liquidity);
     }
 
     function _sendEth(address to, uint256 amount) internal {
@@ -312,6 +366,16 @@ contract BondingCurveToken is ERC20, ReentrancyGuard {
     }
 
     receive() external payable {
-        if (msg.sender != uniswapRouter) revert DirectEthNotAllowed();
+        // Accept ETH from WETH unwrap and from the position manager refunds.
+        if (msg.sender != weth && msg.sender != positionManager) revert DirectEthNotAllowed();
+    }
+
+    /// @dev Accept the position NFT during mint (recipient = this) before transferring to DEAD.
+    function onERC721Received(address, address, uint256, bytes calldata)
+        external
+        pure
+        returns (bytes4)
+    {
+        return this.onERC721Received.selector;
     }
 }

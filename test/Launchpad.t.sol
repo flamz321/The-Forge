@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Test, console2} from "forge-std/Test.sol";
+import {Test} from "forge-std/Test.sol";
 import {LaunchpadFactory} from "../src/LaunchpadFactory.sol";
 import {BondingCurveToken} from "../src/BondingCurveToken.sol";
 import {BondingCurveMath} from "../src/libraries/BondingCurveMath.sol";
-import {MockUniswapV2Router, MockWETH} from "./mocks/MockUniswapV2.sol";
+import {SqrtPriceMath} from "../src/libraries/SqrtPriceMath.sol";
+import {SushiRobinhood} from "../src/libraries/SushiRobinhood.sol";
+import {MockNonfungiblePositionManager, MockWETH} from "./mocks/MockSushiSwapV3.sol";
 
 contract LaunchpadTest is Test {
     LaunchpadFactory internal factory;
-    MockUniswapV2Router internal router;
+    MockNonfungiblePositionManager internal npm;
     MockWETH internal weth;
 
     address internal owner = makeAddr("owner");
@@ -22,21 +24,25 @@ contract LaunchpadTest is Test {
     uint256 internal constant VIRTUAL_ETH = 5 ether;
     uint256 internal constant GRADUATION_ETH = 10 ether;
     uint16 internal constant FEE_BPS = 100; // 1%
+    uint24 internal constant POOL_FEE = 10_000; // 1% clAMM fee
     uint256 internal constant CREATION_FEE = 0.01 ether;
 
     function setUp() public {
         weth = new MockWETH();
-        router = new MockUniswapV2Router(address(weth));
+        npm = new MockNonfungiblePositionManager(address(weth));
 
         LaunchpadFactory.CurveConfig memory cfg = LaunchpadFactory.CurveConfig({
             totalSupplyCap: TOTAL_SUPPLY,
             tokensForSale: TOKENS_FOR_SALE,
             virtualEthReserve: VIRTUAL_ETH,
             graduationEthTarget: GRADUATION_ETH,
-            protocolFeeBps: FEE_BPS
+            protocolFeeBps: FEE_BPS,
+            poolFee: POOL_FEE
         });
 
-        factory = new LaunchpadFactory(owner, feeRecipient, address(router), CREATION_FEE, cfg);
+        factory = new LaunchpadFactory(
+            owner, feeRecipient, address(npm), address(weth), CREATION_FEE, cfg
+        );
 
         vm.deal(alice, 100 ether);
         vm.deal(bob, 100 ether);
@@ -61,12 +67,12 @@ contract LaunchpadTest is Test {
         assertEq(token.balanceOf(address(token)), TOTAL_SUPPLY);
         assertEq(token.tokensForSale(), TOKENS_FOR_SALE);
         assertEq(token.tokensForLiquidity(), TOTAL_SUPPLY - TOKENS_FOR_SALE);
+        assertEq(token.positionManager(), address(npm));
+        assertEq(token.weth(), address(weth));
+        assertEq(token.poolFee(), POOL_FEE);
         assertTrue(factory.isLaunchedToken(address(token)));
         assertEq(factory.allTokensLength(), 1);
-        assertEq(factory.creatorTokensLength(alice), 1);
         assertEq(feeRecipient.balance - feeBalBefore, CREATION_FEE);
-
-        // Virtual tokens seeded so full sale ~= graduation target.
         assertEq(
             token.virtualTokens(),
             (TOKENS_FOR_SALE * (VIRTUAL_ETH + GRADUATION_ETH)) / GRADUATION_ETH
@@ -99,7 +105,6 @@ contract LaunchpadTest is Test {
         assertGt(ethOut, 0);
         assertEq(token.balanceOf(bob), 0);
         assertEq(bob.balance - ethBefore, ethOut);
-        // Round-trip loses the protocol fee both ways.
         assertLt(ethOut, 1 ether);
     }
 
@@ -124,27 +129,26 @@ contract LaunchpadTest is Test {
         token.buy{value: 0.1 ether}(tokensOut + 1, bob);
     }
 
-    function test_GraduationOnFullRaise() public {
+    function test_GraduationToSushiClamm() public {
         BondingCurveToken token = _createToken();
 
-        // Buy in chunks until the curve graduates. Account for 1% fee so net ETH to curve = 10.
-        // Gross needed ≈ 10 / 0.99
         uint256 gross = (GRADUATION_ETH * 10_000) / (10_000 - FEE_BPS) + 0.05 ether;
-
         vm.prank(bob);
         token.buy{value: gross}(0, bob);
 
         assertTrue(token.graduated());
         assertEq(token.realEthReserves(), 0);
-        assertTrue(token.pair() != address(0));
+        assertTrue(token.pool() != address(0));
+        assertGt(token.positionTokenId(), 0);
+        // Position NFT locked at dead address.
+        assertEq(npm.ownerOf(token.positionTokenId()), address(0xdead));
 
-        // Curve trading disabled after graduation.
         vm.prank(alice);
         vm.expectRevert(BondingCurveToken.AlreadyGraduated.selector);
         token.buy{value: 0.1 ether}(0, alice);
     }
 
-    function test_GraduationBurnsUnsoldAndLocksLP() public {
+    function test_GraduationBurnsUnsoldInventory() public {
         BondingCurveToken token = _createToken();
 
         uint256 gross = (GRADUATION_ETH * 10_000) / (10_000 - FEE_BPS) + 0.05 ether;
@@ -152,11 +156,7 @@ contract LaunchpadTest is Test {
         token.buy{value: gross}(0, bob);
 
         assertTrue(token.graduated());
-        // Contract should hold no leftover inventory after burn.
         assertEq(token.balanceOf(address(token)), 0);
-        // LP minted to dead address by mock router.
-        address pair = token.pair();
-        assertGt(IERC20Like(pair).balanceOf(address(0xdead)), 0);
     }
 
     function test_ProgressAndMarketCap() public {
@@ -178,8 +178,17 @@ contract LaunchpadTest is Test {
         assertGt(tokensOut, 0);
 
         uint256 ethOut = BondingCurveMath.getEthOut(tokensOut, vEth + 1 ether, vTok - tokensOut);
-        // Selling exactly what was bought (ignoring fees) returns nearly 1 ETH.
         assertApproxEqRel(ethOut, 1 ether, 0.001e18);
+
+        uint160 sqrtP = SqrtPriceMath.encodeSqrtPriceX96(200_000_000 ether, 10 ether);
+        assertGt(uint256(sqrtP), 0);
+    }
+
+    function test_SushiRobinhoodAddresses() public pure {
+        assertEq(SushiRobinhood.CHAIN_ID, 4663);
+        assertEq(SushiRobinhood.V3_POSITION_MANAGER, 0x51d0e5188afe12d502e29D982d20C190e7816107);
+        assertEq(SushiRobinhood.WETH, 0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73);
+        assertEq(SushiRobinhood.DEFAULT_POOL_FEE, 10_000);
     }
 
     function test_OnlyOwnerCanUpdateConfig() public {
@@ -188,7 +197,8 @@ contract LaunchpadTest is Test {
             tokensForSale: TOKENS_FOR_SALE,
             virtualEthReserve: 3 ether,
             graduationEthTarget: 8 ether,
-            protocolFeeBps: 50
+            protocolFeeBps: 50,
+            poolFee: 3000
         });
 
         vm.prank(alice);
@@ -203,12 +213,14 @@ contract LaunchpadTest is Test {
             uint256 tokensForSale,
             uint256 virtualEthReserve,
             uint256 graduationEthTarget,
-            uint16 protocolFeeBps
+            uint16 protocolFeeBps,
+            uint24 poolFee
         ) = factory.curveConfig();
 
         assertEq(virtualEthReserve, 3 ether);
         assertEq(graduationEthTarget, 8 ether);
         assertEq(protocolFeeBps, 50);
+        assertEq(poolFee, 3000);
         assertEq(totalSupplyCap, TOTAL_SUPPLY);
         assertEq(tokensForSale, TOKENS_FOR_SALE);
     }
@@ -218,8 +230,21 @@ contract LaunchpadTest is Test {
         vm.expectRevert(LaunchpadFactory.InsufficientCreationFee.selector);
         factory.createToken{value: CREATION_FEE - 1}("X", "X", "uri");
     }
-}
 
-interface IERC20Like {
-    function balanceOf(address) external view returns (uint256);
+    function test_FactoryDefaultsToSushiRobinhoodWhenZero() public {
+        LaunchpadFactory.CurveConfig memory cfg = LaunchpadFactory.CurveConfig({
+            totalSupplyCap: TOTAL_SUPPLY,
+            tokensForSale: TOKENS_FOR_SALE,
+            virtualEthReserve: VIRTUAL_ETH,
+            graduationEthTarget: GRADUATION_ETH,
+            protocolFeeBps: FEE_BPS,
+            poolFee: POOL_FEE
+        });
+
+        LaunchpadFactory f =
+            new LaunchpadFactory(owner, feeRecipient, address(0), address(0), CREATION_FEE, cfg);
+
+        assertEq(f.positionManager(), SushiRobinhood.V3_POSITION_MANAGER);
+        assertEq(f.weth(), SushiRobinhood.WETH);
+    }
 }
